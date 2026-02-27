@@ -51,6 +51,12 @@ pub struct VhostUserEndpointState {
 }
 
 #[derive(Serialize, Deserialize, Clone, Default)]
+pub struct VfioEndpointState {
+    pub bdf: String,
+    pub guest_mac: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct EndpointState {
     pub physical_endpoint: Option<PhysicalEndpointState>,
     pub veth_endpoint: Option<VethEndpointState>,
@@ -59,5 +65,6 @@ pub struct EndpointState {
     pub vlan_endpoint: Option<VlanEndpointState>,
     pub tap_endpoint: Option<TapEndpointState>,
     pub vhost_user_endpoint: Option<VhostUserEndpointState>,
+    pub vfio_endpoint: Option<VfioEndpointState>,
     // TODO : other endpoint
 }

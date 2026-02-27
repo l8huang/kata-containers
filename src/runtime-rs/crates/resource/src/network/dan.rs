@@ -34,7 +34,7 @@ use tokio::sync::RwLock;
 use super::network_entity::NetworkEntity;
 use super::utils::address::{ip_family_from_ip_addr, parse_ip_cidr};
 use super::{EndpointState, Network};
-use crate::network::endpoint::{TapEndpoint, VhostUserEndpoint};
+use crate::network::endpoint::{TapEndpoint, VhostUserEndpoint, VfioEndpoint};
 use crate::network::network_info::network_info_from_dan::NetworkInfoFromDan;
 use crate::network::utils::generate_private_mac_addr;
 use crate::network::Endpoint;
@@ -113,6 +113,13 @@ impl DanInner {
                     )
                     .await
                     .with_context(|| format!("create a {tap_name} tap endpoint"))?,
+                ),
+                Device::Vfio { pci_device_id } => Arc::new(
+                    VfioEndpoint::new(dev_mgr, &name, &device.guest_mac, pci_device_id)
+                        .await
+                        .with_context(|| {
+                            format!("create a VFIO endpoint for BDF {pci_device_id}")
+                        })?,
                 ),
             };
 
@@ -251,6 +258,13 @@ pub(crate) enum Device {
         queue_num: usize,
         #[serde(default)]
         queue_size: usize,
+    },
+    /// VFIO device (e.g. SR-IOV VF) to be passed through and used as a network interface in the guest.
+    #[serde(rename = "vfio")]
+    Vfio {
+        /// Host PCI BDF (e.g. "0000:01:00.0")
+        #[serde(rename = "pci_device_id")]
+        pci_device_id: String,
     },
 }
 
@@ -417,5 +431,34 @@ mod tests {
         };
 
         assert_eq!(dev_from_json, dev);
+    }
+
+    #[test]
+    fn test_dan_json_vfio() {
+        let json_str = r#"{
+            "name": "eth0",
+            "guest_mac": "0a:58:0a:0a:00:05",
+            "device": {
+                "type": "vfio",
+                "pci_device_id": "0000:01:00.0"
+            },
+            "network_info": {
+                "interface": {
+                    "ip_addresses": ["10.10.0.5/24"],
+                    "mtu": 1500,
+                    "ntype": "",
+                    "flags": 0
+                },
+                "routes": [],
+                "neighbors": []
+            }
+        }"#;
+        let dev_from_json: DanDevice = serde_json::from_str(json_str).unwrap();
+        assert_eq!(dev_from_json.name, "eth0");
+        assert_eq!(dev_from_json.guest_mac, "0a:58:0a:0a:00:05");
+        match &dev_from_json.device {
+            Device::Vfio { pci_device_id } => assert_eq!(pci_device_id, "0000:01:00.0"),
+            _ => panic!("expected Vfio device"),
+        }
     }
 }
