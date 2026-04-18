@@ -103,6 +103,7 @@ func (device *VFIODevice) Attach(ctx context.Context, devReceiver api.DeviceRece
 	deviceLogger().WithField("cold-plug", coldPlug).Info("Attaching VFIO device")
 
 	if coldPlug {
+		deviceLogger().Info("XXXXX cold-plug VF step 11: VFIODevice.Attach coldPlug=true, calling AppendDevice")
 		if err := devReceiver.AppendDevice(ctx, device); err != nil {
 			deviceLogger().WithError(err).Error("Failed to append device")
 			return err
@@ -295,6 +296,7 @@ func GetVFIODevPath(bdf string) (string, error) {
 // driver if present.
 // Will be called by a network interface or a generic pcie device.
 func BindDevicetoVFIO(bdf, hostDriver string) (string, error) {
+	deviceLogger().Info("XXXXX cold-plug VF step 8: BindDevicetoVFIO start (driver_override, unbind, drivers_probe)")
 
 	overrideDriverPath := fmt.Sprintf(pciDriverOverridePath, bdf)
 	deviceLogger().WithFields(logrus.Fields{
@@ -329,6 +331,7 @@ func BindDevicetoVFIO(bdf, hostDriver string) (string, error) {
 		return "", err
 	}
 
+	deviceLogger().Info("XXXXX cold-plug VF step 8: BindDevicetoVFIO done, getting VFIO dev path")
 	return GetVFIODevPath(bdf)
 }
 

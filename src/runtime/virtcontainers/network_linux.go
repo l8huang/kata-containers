@@ -141,6 +141,7 @@ func (n *LinuxNetwork) addSingleEndpoint(ctx context.Context, s *Sandbox, netInf
 			// Fail early to prevent the VF interface from being unbound and rebound to the VFIO driver.
 			return nil, fmt.Errorf("unable to add PhysicalEndpoint %s because cold_plug_vfio is disabled", netInfo.Iface.Name)
 		}
+		networkLogger().Infof("XXXXX cold-plug VF: addSingleEndpoint creating PhysicalEndpoint and calling endpoint.Attach: name: %s, addr: %v", netInfo.Iface.Name, netInfo.Addrs)
 		networkLogger().WithField("interface", netInfo.Iface.Name).Info("Physical network interface found")
 		endpoint, err = createPhysicalEndpoint(netInfo)
 	} else {
@@ -344,6 +345,9 @@ func (n *LinuxNetwork) addAllEndpoints(ctx context.Context, s *Sandbox, hotplug 
 		return err
 	}
 
+	for _, endpoint := range endpoints {
+		networkLogger().Infof("XXXXX cold-plug VF: addAllEndpoints: name: %s, hw addr: %s, type: %s, pci path: %s", endpoint.Name(), endpoint.HardwareAddr(), endpoint.Type(), endpoint.PciPath())
+	}
 	// If the scan found no usable endpoints, check whether the
 	// hypervisor is running in a different namespace and retry there.
 	if len(endpoints) == 0 && s != nil {
@@ -616,10 +620,12 @@ func (n *LinuxNetwork) AddEndpoints(ctx context.Context, s *Sandbox, endpointsIn
 	if endpointsInfo == nil {
 		// If a sandbox has a DAN configuration, it takes priority and will be used exclusively.
 		if n.danConfigPath != "" {
+			networkLogger().Info("XXXXX cold-plug VF step 5: AddEndpoints taking addDanEndpoints path: %s", n.danConfigPath)
 			if err := n.addDanEndpoints(); err != nil {
 				return nil, err
 			}
 		} else {
+			networkLogger().Info("XXXXX cold-plug VF step 5: AddEndpoints taking addAllEndpoints path")
 			if err := n.addAllEndpoints(ctx, s, hotplug); err != nil {
 				return nil, err
 			}

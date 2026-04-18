@@ -95,6 +95,7 @@ func (endpoint *PhysicalEndpoint) Attach(ctx context.Context, s *Sandbox) error 
 
 	// Unbind physical interface from host driver and bind to vfio
 	// so that it can be passed to qemu.
+	networkLogger().Info("XXXXX cold-plug VF step 7: PhysicalEndpoint.Attach calling bindNICToVFIO -> BindDevicetoVFIO")
 	vfioPath, err := bindNICToVFIO(endpoint)
 	if err != nil {
 		return err
@@ -114,6 +115,7 @@ func (endpoint *PhysicalEndpoint) Attach(ctx context.Context, s *Sandbox) error 
 		Port:          s.config.HypervisorConfig.ColdPlugVFIO,
 	}
 
+	networkLogger().Info("XXXXX cold-plug VF step 9: PhysicalEndpoint.Attach calling s.AddDevice with ColdPlug=true")
 	_, err = s.AddDevice(ctx, d)
 	return err
 }

@@ -58,6 +58,7 @@ func createSandboxFromConfig(ctx context.Context, sandboxConfig SandboxConfig, f
 	defer span.End()
 
 	// Create the sandbox.
+	virtLog.Info("XXXXX cold-plug VF step 1: createSandboxFromConfig calling createSandbox() -> newSandbox()")
 	s, err := createSandbox(ctx, sandboxConfig, factory)
 	if err != nil {
 		return nil, err
@@ -73,12 +74,13 @@ func createSandboxFromConfig(ctx context.Context, sandboxConfig SandboxConfig, f
 	// network rollback
 	defer func() {
 		if err != nil {
-			virtLog.Info("Removing network after failure in createSandbox")
+			virtLog.Infof("Removing network after failure in createSandbox: %v", err)
 			s.removeNetwork(ctx)
 		}
 	}()
 
 	// Create the sandbox network
+	virtLog.Info("XXXXX cold-plug VF step 3: createSandboxFromConfig calling createNetwork()")
 	if err = s.createNetwork(ctx); err != nil {
 		return nil, err
 	}

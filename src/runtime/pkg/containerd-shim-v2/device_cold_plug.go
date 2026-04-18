@@ -7,8 +7,12 @@ package containerdshim
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/kata-containers/kata-containers/src/runtime/pkg/device/config"
@@ -28,6 +32,8 @@ const (
 	crioNamespaceAnnotation = "io.kubernetes.cri-o.Namespace"
 )
 
+var pciBDFPattern = regexp.MustCompile(`^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$`)
+
 // coldPlugDevices handles cold plug of CDI devices into the sandbox
 // kubelet's PodResources API is used for determining the devices to be
 // cold plugged, if so configured. Otherwise, cdi annotations can be used for
@@ -41,7 +47,7 @@ func coldPlugDevices(ctx context.Context, s *service, ociSpec *specs.Spec) error
 
 	kubeletSock := s.config.PodResourceAPISock
 	if kubeletSock != "" {
-		return coldPlugWithAPI(ctx, s, ociSpec)
+		return coldPlugWithAPI(ctx, s, ociSpec, true)
 	}
 
 	shimLog.Debug("config.PodResourceAPISock not set, skip k8s based device cold plug")
@@ -58,12 +64,21 @@ func coldPlugDevices(ctx context.Context, s *service, ociSpec *specs.Spec) error
 	return nil
 }
 
-func coldPlugWithAPI(ctx context.Context, s *service, ociSpec *specs.Spec) error {
+func coldPlugWithAPI(ctx context.Context, s *service, ociSpec *specs.Spec, skipVF bool) error {
 	ann := ociSpec.Annotations
-	devices, err := getDeviceSpec(ctx, s.config.PodResourceAPISock, ann)
+	devices, err := getDeviceSpec(ctx, s.config.PodResourceAPISock, ann, skipVF)
 	if err != nil {
 		return err
 	}
+	marshalJSON := func(x interface{}) string {
+		data, err := json.Marshal(x)
+		if err != nil {
+			return fmt.Sprintf("failed to marshal, error %s", err)
+		}
+		return string(data)
+	}
+	shimLog.Debugf("XXXXX cold-plug: ociSpec before: %s", marshalJSON(ociSpec))
+	shimLog.Debugf("XXXXX cold-plug: Device found in Pod Resources %v", devices)
 
 	if len(devices) == 0 {
 		shimLog.WithField("pod", debugPodID(ann)).Debug("No devices found in Pod Resources, skip cold plug")
@@ -74,6 +89,7 @@ func coldPlugWithAPI(ctx context.Context, s *service, ociSpec *specs.Spec) error
 	if err != nil {
 		return fmt.Errorf("cold plug: CDI device injection failed: %w", err)
 	}
+	shimLog.Debugf("XXXXX cold-plug: ociSpec after: %s", marshalJSON(ociSpec))
 
 	return nil
 }
@@ -82,7 +98,7 @@ func coldPlugWithAPI(ctx context.Context, s *service, ociSpec *specs.Spec) error
 // kubelet's pod resource api. This is necessary for cold plug because
 // the Kubelet does not pass the device information via CRI during
 // Sandbox creation.
-func getDeviceSpec(ctx context.Context, socket string, ann map[string]string) ([]string, error) {
+func getDeviceSpec(ctx context.Context, socket string, ann map[string]string, skipVF bool) ([]string, error) {
 	podName, podNs := getPodIdentifiers(ann)
 
 	// create dialer for unix socket
@@ -128,7 +144,24 @@ func getDeviceSpec(ctx context.Context, socket string, ann map[string]string) ([
 		for _, d := range container.Devices {
 			shimLog.WithField("container", container.Name).Debugf("Pod Resources Device: %s = %v\n",
 				d.ResourceName, d.DeviceIds)
-			cdiDevs := formatCDIDevIDs(d.ResourceName, d.DeviceIds)
+
+			deviceIDs := d.DeviceIds
+			if skipVF {
+				var filtered []string
+				for _, id := range d.DeviceIds {
+					if isVFDevice(id) {
+						shimLog.WithField("container", container.Name).
+							WithField("resource", d.ResourceName).
+							WithField("deviceID", id).
+							Info("Skipping VF device from PodResources CDI injection")
+						continue
+					}
+					filtered = append(filtered, id)
+				}
+				deviceIDs = filtered
+			}
+
+			cdiDevs := formatCDIDevIDs(d.ResourceName, deviceIDs)
 			devices = append(devices, cdiDevs...)
 		}
 	}
@@ -143,6 +176,27 @@ func formatCDIDevIDs(specName string, devIDs []string) []string {
 		result = append(result, fmt.Sprintf("%s=%s", specName, id))
 	}
 	return result
+}
+
+func isVFDevice(deviceID string) bool {
+	if !pciBDFPattern.MatchString(deviceID) {
+		return false
+	}
+
+	physfnPath := filepath.Join("/sys/bus/pci/devices", deviceID, "physfn")
+	if _, err := os.Stat(physfnPath); err != nil {
+		return false
+	}
+
+	// A VF can be bound to vfio-pci already and represented via CDI.
+	// Only skip kernel-bound VFs (e.g. mlx5_core) from CDI injection.
+	driverPath, err := os.Readlink(filepath.Join("/sys/bus/pci/devices", deviceID, "driver"))
+	if err != nil {
+		// If there is no current driver binding, keep it in CDI path.
+		return false
+	}
+
+	return filepath.Base(driverPath) != "vfio-pci"
 }
 
 // getPodIdentifiers returns the pod name and namespace from annotations.

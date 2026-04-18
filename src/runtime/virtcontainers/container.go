@@ -1044,6 +1044,7 @@ func (c *Container) createErofsDevices(ctx context.Context) ([]config.DeviceInfo
 }
 
 func (c *Container) createDevices(ctx context.Context, contConfig *ContainerConfig) error {
+	c.Logger().WithField("container-id", c.id).Info("XXXXX cold-plug VF: createDevices entered")
 	// If devices were not found in storage, create Device implementations
 	// from the configuration. This should happen at create.
 	var storedDevices []ContainerDevice
@@ -1093,10 +1094,12 @@ func (c *Container) createDevices(ctx context.Context, contConfig *ContainerConf
 			hotPlugDevices = append(hotPlugDevices, deviceInfos[i])
 			continue
 		}
-		// Device is already cold-plugged at sandbox creation time
-		// ignore it for the container creation
+		// When cold-plug is enabled, the VF/SR-IOV device is already attached to the VM
+		// at sandbox creation time. Skip it here so we never try to hot-plug it again.
+		// We still need to send it to the agent for pcimap only (see below) so
+		// update_env_pci can set PCIDEVICE_* env vars the container spec has.
 		if coldPlugVFIO && isVFIODevice {
-			vfioColdPlugDevices = append(vfioColdPlugDevices, deviceInfos[i])
+			c.Logger().WithField("container-id", c.id).WithField("device", vfio.ContainerPath).Info("cold-plug VFIO enabled: skipping SR-IOV/VF from container resource list (already cold-plugged at sandbox creation)")
 			continue
 		}
 		hotPlugDevices = append(hotPlugDevices, deviceInfos[i])
@@ -1114,11 +1117,28 @@ func (c *Container) createDevices(ctx context.Context, contConfig *ContainerConf
 		sortedVFIODevices := sortContainerVFIODevices(vfioColdPlugDevices)
 		// Combine sorted VFIO devices with hot-plug devices
 		deviceInfos = append(sortedVFIODevices, hotPlugDevices...)
+		c.Logger().WithField("devices", deviceInfos).WithField("branch", "VFIOModeVFIO").Info("XXXXX cold-plug VF: deviceInfos for container (cold+hot)")
 	} else {
-		deviceInfos = sortContainerVFIODevices(hotPlugDevices)
+		// When cold-plug is enabled, vfioColdPlugDevices is empty (SR-IOV/VF skipped above; PCIDEVICE_* stripped in kata_agent).
+		// Otherwise combine cold-plug and hot-plug device lists for the container.
+		deviceInfos = sortContainerVFIODevices(append(vfioColdPlugDevices, hotPlugDevices...))
+		c.Logger().WithField("devices", deviceInfos).WithField("branch", "guest-kernel-or-hotplug").Info("XXXXX cold-plug VF: deviceInfos for container")
 	}
 
 	for _, info := range deviceInfos {
+		// Reuse device already attached to the sandbox (e.g. cold-plug VFIO) instead of creating a duplicate.
+		existing := c.sandbox.devManager.FindDevice(&info)
+		if existing != nil && existing.GetAttachCount() > 0 {
+			c.Logger().WithField("container-id", c.id).WithField("device-id", existing.DeviceID()).WithField("host-path", info.HostPath).Info("XXXXX cold-plug VF: reusing existing sandbox device for container")
+			storedDevices = append(storedDevices, ContainerDevice{
+				ID:            existing.DeviceID(),
+				ContainerPath: info.ContainerPath,
+				FileMode:      info.FileMode,
+				UID:           info.UID,
+				GID:           info.GID,
+			})
+			continue
+		}
 		dev, err := c.sandbox.devManager.NewDevice(info)
 		if err != nil {
 			return err

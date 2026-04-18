@@ -616,10 +616,25 @@ func (k *kataAgent) updateInterface(ctx context.Context, ifc *pbTypes.Interface)
 	// wait until the device ready in guest.
 
 	var resultingInterface interface{}
+	var attempt uint
 
 	err := retry.Do(func() error {
+		attempt++
+		if dump, mErr := protojson.Marshal(ifcReq); mErr != nil {
+			k.Logger().WithError(mErr).Warn("updateInterface: could not marshal UpdateInterfaceRequest for debug log")
+		} else {
+			k.Logger().WithFields(logrus.Fields{
+				"update_interface_attempt": attempt,
+				"update_interface_req":     string(dump),
+			}).Debug("updateInterface: sending UpdateInterfaceRequest to guest agent")
+		}
+
 		if resInterface, nerr := k.sendReq(ctx, ifcReq); nerr != nil {
 			errMsg := nerr.Error()
+			k.Logger().WithFields(logrus.Fields{
+				"update_interface_attempt": attempt,
+				"update_interface_err":     errMsg,
+			}).Debug("updateInterface: UpdateInterface RPC failed")
 			if !strings.Contains(errMsg, "Link not found") {
 				return retry.Unrecoverable(nerr)
 			}
@@ -814,6 +829,7 @@ func (k *kataAgent) startSandbox(ctx context.Context, sandbox *Sandbox) error {
 	span, ctx := katatrace.Trace(ctx, k.Logger(), "StartVM", kataAgentTracingTags)
 	defer span.End()
 
+	k.Logger().Infof("XXXXX cold-plug VF step 13: kataAgent.startSandbox, hv type: %s", sandbox.config.HypervisorType)
 	if err := k.setAgentURL(); err != nil {
 		return err
 	}
@@ -857,6 +873,7 @@ func (k *kataAgent) startSandbox(ctx context.Context, sandbox *Sandbox) error {
 
 	storages := setupStorages(ctx, sandbox)
 
+	k.Logger().Info("XXXXX cold-plug VF: kataAgent.startSandbox sending CreateSandboxRequest")
 	req := &grpc.CreateSandboxRequest{
 		Hostname:      hostname,
 		Dns:           dns,
@@ -1307,9 +1324,12 @@ func (k *kataAgent) rollbackFailingContainerCreation(ctx context.Context, c *Con
 }
 
 func (k *kataAgent) setupNetworks(ctx context.Context, sandbox *Sandbox, c *Container) error {
+	k.Logger().Infof("XXXXX cold-plug VF step 14: kataAgent.setupNetworks, network id: %s", sandbox.network.NetworkID())
 	if sandbox.network.NetworkID() == "" {
 		return nil
 	}
+
+	k.Logger().Infof("XXXXX cold-plug VF step 14: kataAgent.setupNetworks, hotplugNetworkConfigApplied: %t", sandbox.hotplugNetworkConfigApplied)
 
 	var err error
 	var endpoints []Endpoint
@@ -1320,6 +1340,7 @@ func (k *kataAgent) setupNetworks(ctx context.Context, sandbox *Sandbox, c *Cont
 		// is implemented, the VFIO network devices will be attached before container
 		// creation, so no need to skip them here anymore.
 		for _, ep := range sandbox.network.Endpoints() {
+			k.Logger().Infof("XXXXX cold-plug VF step 14: kataAgent.setupNetworks, endpoint: %s, type: %s", ep.Name(), ep.Type())
 			if ep.Type() != VfioEndpointType {
 				endpoints = append(endpoints, ep)
 			}
@@ -1352,6 +1373,9 @@ func (k *kataAgent) setupNetworks(ctx context.Context, sandbox *Sandbox, c *Cont
 	interfaces, routes, neighs, err := generateVCNetworkStructures(ctx, endpoints)
 	if err != nil {
 		return err
+	}
+	if sandbox.config.HypervisorConfig.ColdPlugVFIO != config.NoPort {
+		clearVFIODevicePath(interfaces)
 	}
 
 	if err = k.updateInterfaces(ctx, interfaces); err != nil {
@@ -1497,6 +1521,19 @@ func (k *kataAgent) createContainer(ctx context.Context, sandbox *Sandbox, c *Co
 	err = k.constrainGRPCSpec(grpcSpec, passSeccomp, sandbox.config.HypervisorConfig.DisableGuestSeLinux, sandbox.config.GuestSeLinuxLabel, sandbox.config.VfioMode == config.VFIOModeGuestKernel)
 	if err != nil {
 		return nil, err
+	}
+
+	// When cold-plug VFIO is enabled, we do not send the VF device to the agent (it is already
+	// in the VM). Strip PCIDEVICE_* env vars so the agent's update_env_pci has nothing to look up
+	// and we avoid "No PCI mapping found" and uevent timeouts.
+	if sandbox.config.HypervisorConfig.ColdPlugVFIO != config.NoPort && grpcSpec.Process != nil && len(grpcSpec.Process.Env) > 0 {
+		var filtered []string
+		for _, e := range grpcSpec.Process.Env {
+			if !strings.HasPrefix(e, "PCIDEVICE_") {
+				filtered = append(filtered, e)
+			}
+		}
+		grpcSpec.Process.Env = filtered
 	}
 
 	req := &grpc.CreateContainerRequest{

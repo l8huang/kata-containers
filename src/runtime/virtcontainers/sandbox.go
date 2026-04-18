@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -393,6 +394,9 @@ func (s *Sandbox) configureGuestNetwork(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("generating network structures: %w", err)
 	}
+	if s.config.HypervisorConfig.ColdPlugVFIO != config.NoPort {
+		clearVFIODevicePath(interfaces)
+	}
 	for _, ifc := range interfaces {
 		if _, err := s.agent.updateInterface(ctx, ifc); err != nil {
 			return fmt.Errorf("updating interface %s in guest: %w", ifc.Name, err)
@@ -760,12 +764,14 @@ func newSandbox(ctx context.Context, sandboxConfig SandboxConfig, factory Factor
 
 	setHypervisorConfigAnnotations(&sandboxConfig)
 
+	s.Logger().Info("XXXXX cold-plug VF step 2: newSandbox calling coldOrHotPlugVFIO()")
 	coldPlugVFIO, err := s.coldOrHotPlugVFIO(&sandboxConfig)
 	if err != nil {
 		return nil, err
 	}
 
 	// store doesn't require hypervisor to be stored immediately
+	s.Logger().Info("XXXXX cold-plug VF step 2: newSandbox calling CreateVM()")
 	if err = s.hypervisor.CreateVM(ctx, s.id, s.network, &sandboxConfig.HypervisorConfig); err != nil {
 		return nil, err
 	}
@@ -775,10 +781,12 @@ func newSandbox(ctx context.Context, sandboxConfig SandboxConfig, factory Factor
 	}
 
 	if !coldPlugVFIO {
+		s.Logger().Info("XXXXX cold-plug VF step 2: coldPlugVFIO is false, skipping cold-plug AddDevice loop")
 		return s, nil
 	}
 
 	for _, dev := range sandboxConfig.HypervisorConfig.VFIODevices {
+		s.Logger().Info("XXXXX cold-plug VF step 2: newSandbox cold-plug AddDevice for VFIODevices from container spec")
 		s.Logger().Info("cold-plug device: ", dev)
 		_, err := s.AddDevice(ctx, dev)
 		if err != nil {
@@ -813,6 +821,11 @@ func (s *Sandbox) coldOrHotPlugVFIO(sandboxConfig *SandboxConfig) (bool, error) 
 	// Aggregate all the containner devices for hot-plug and use them to dedcue
 	// the correct amount of ports to reserve for the hypervisor.
 	hotPlugVFIO := (sandboxConfig.HypervisorConfig.HotPlugVFIO != config.NoPort)
+
+	// Kata does not support cold-plug and hot-plug VFIO simultaneously. Config validation
+	// (checkPCIeConfig in pkg/katautils/config.go) already errors if both are set to a port;
+	// only one of cold_plug_vfio or hot_plug_vfio may be non-no-port. The checks below
+	// assign each VFIO device to cold or hot accordingly.
 
 	//modeIsGK := (sandboxConfig.VfioMode == config.VFIOModeGuestKernel)
 	// modeIsVFIO is needed at the container level not the sandbox level.
@@ -1135,6 +1148,7 @@ func (s *Sandbox) createNetwork(ctx context.Context) error {
 	}
 
 	// Add all the networking endpoints.
+	s.Logger().Info("XXXXX cold-plug VF step 4: createNetwork calling AddEndpoints(ctx, s, nil, false)")
 	if _, err := s.network.AddEndpoints(ctx, s, nil, false); err != nil {
 		return err
 	}
@@ -2274,14 +2288,33 @@ func (s *Sandbox) UnsetSandboxBlockIndex(index int) error {
 // vhost user device to sandbox
 // Sandbox implement DeviceReceiver interface from device/api/interface.go
 func (s *Sandbox) AppendDevice(ctx context.Context, device api.Device) error {
+	s.Logger().Info("XXXXX cold-plug VF step 12: Sandbox.AppendDevice")
 	switch device.DeviceType() {
 	case config.VhostUserSCSI, config.VhostUserNet, config.VhostUserBlk, config.VhostUserFS:
 		return s.hypervisor.AddDevice(ctx, device.GetDeviceInfo().(*config.VhostUserDeviceAttrs), VhostuserDev)
 	case config.DeviceVFIO:
+		s.Logger().Info("XXXXX cold-plug VF step 12: AppendDevice DeviceVFIO, calling hypervisor.AddDevice")
 		vfioDevs := device.GetDeviceInfo().([]*config.VFIODev)
 		for _, d := range vfioDevs {
-			return s.hypervisor.AddDevice(ctx, *d, VfioDev)
+			if err := s.hypervisor.AddDevice(ctx, *d, VfioDev); err != nil {
+				return err
+			}
 		}
+		// Set GuestPciPath on each VfioDev so the agent receives host_bdf=guest_path in CreateContainer.
+		// For cold-plug the path is deterministic from the root port Bus (e.g. rp0 -> 02/00).
+		for _, d := range vfioDevs {
+			if d.Bus == "" {
+				continue
+			}
+			guestPath, err := coldPlugGuestPathFromBus(d.Bus)
+			if err != nil {
+				s.Logger().WithError(err).WithField("bus", d.Bus).Warn("cold-plug: could not compute guest PCI path, agent may fail to add device")
+				continue
+			}
+			d.GuestPciPath = guestPath
+			s.Logger().WithField("host-bdf", d.BDF).WithField("bus", d.Bus).WithField("guest-path", guestPath.String()).Debug("cold-plug: set GuestPciPath for VFIO device")
+		}
+		return nil
 	default:
 		s.Logger().WithField("device-type", device.DeviceType()).
 			Warn("Could not append device: unsupported device type")
@@ -2292,6 +2325,7 @@ func (s *Sandbox) AppendDevice(ctx context.Context, device api.Device) error {
 
 // AddDevice will add a device to sandbox
 func (s *Sandbox) AddDevice(ctx context.Context, info config.DeviceInfo) (api.Device, error) {
+	s.Logger().Info("XXXXX cold-plug VF step 10: Sandbox.AddDevice (NewDevice -> AttachDevice -> VFIODevice.Attach)")
 	if s.devManager == nil {
 		return nil, fmt.Errorf("device manager isn't initialized")
 	}
@@ -2340,6 +2374,25 @@ func (s *Sandbox) GetVfioDeviceGuestPciPath(hostBDF string) types.PciPath {
 	}
 
 	return types.PciPath{}
+}
+
+// coldPlugGuestPathFromBus returns the guest PCI path for a cold-plugged VFIO device
+// on the given root port bus (e.g. "rp0"). For Q35, the first root port is at slot 2 (0x02),
+// so the device on rp0 appears at path "02/00".
+func coldPlugGuestPathFromBus(bus string) (types.PciPath, error) {
+	const q35FirstRootPortSlot = 2
+	prefix := string(config.PCIeRootPortPrefix)
+	if !strings.HasPrefix(bus, prefix) {
+		return types.PciPath{}, fmt.Errorf("cold-plug bus %q does not start with %q", bus, prefix)
+	}
+	portStr := strings.TrimPrefix(bus, prefix)
+	portIndex, err := strconv.Atoi(portStr)
+	if err != nil {
+		return types.PciPath{}, fmt.Errorf("cold-plug bus %q: invalid port index: %w", bus, err)
+	}
+	rootPortSlot := q35FirstRootPortSlot + portIndex
+	pathStr := fmt.Sprintf("%02x/00", rootPortSlot)
+	return types.PciPathFromString(pathStr)
 }
 
 // updateResources will:

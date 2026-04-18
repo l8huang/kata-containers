@@ -345,6 +345,16 @@ func generateVCNetworkStructures(ctx context.Context, endpoints []Endpoint) ([]*
 	return ifaces, routes, neighs, nil
 }
 
+// clearVFIODevicePath makes agent-side network update skip PCI uevent waits for
+// VFIO interfaces that are already present (cold-plug scenarios).
+func clearVFIODevicePath(interfaces []*pbTypes.Interface) {
+	for _, ifc := range interfaces {
+		if ifc != nil && ifc.Type == string(VfioEndpointType) {
+			ifc.DevicePath = ""
+		}
+	}
+}
+
 func createNetworkInterfacePair(idx int, ifName string, interworkingModel NetInterworkingModel) (NetworkInterfacePair, error) {
 	uniqueID := uuid.Generate().String()
 
